@@ -36,7 +36,9 @@ static GC gc;
 static XftFont *font;
 static XftDraw *xd;
 static XftColor xftfg, xftdim;
-static unsigned long bgpx, fgpx, borderpx_col;
+static unsigned long bgpx, fgpx, borderpx_col, recpx, busypx;
+static int micrec; /* hstt: 0 idle, 1 recording, 2 transcribing */
+static int blink;  /* flips every refresh while recording */
 static Atom xembed, manager, trayatom, trayopcode, trayorient, netcurdesk;
 static Window *icons; /* stb_ds array, in docking order */
 static int visible;
@@ -109,6 +111,8 @@ static void loadconfig(void) {
     envstr("HTRAY_BG", &col_bg);
     envstr("HTRAY_FG", &col_fg);
     envstr("HTRAY_BORDER", &col_border);
+    envstr("HTRAY_REC", &col_rec);
+    envstr("HTRAY_BUSY", &col_busy);
     envstr("HTRAY_FONT", &fontname);
     envstr("HTRAY_TIMEFMT", &timefmt);
     envstr("HTRAY_INPUTCMD", &inputcmd);
@@ -261,6 +265,25 @@ static void updatedesktop(void) {
         desktxt[0] = '\0';
 }
 
+/* what hstt is doing, from its pid file in $XDG_RUNTIME_DIR: the pid,
+ * then "recording" or "transcribing" (an older hstt writes the pid alone:
+ * recording); gone or dead = idle */
+static int hsttstate(void) {
+    const char *dir = getenv("XDG_RUNTIME_DIR");
+    char path[512], state[32] = "";
+    long pid = 0;
+    FILE *f;
+
+    snprintf(path, sizeof path, "%s/hstt.pid", dir ? dir : "/tmp");
+    if (!(f = fopen(path, "r")))
+        return 0;
+    if (fscanf(f, "%ld %31s", &pid, state) < 1 || pid <= 0 ||
+        kill((pid_t)pid, 0) != 0)
+        pid = 0;
+    fclose(f);
+    return !pid ? 0 : !strcmp(state, "transcribing") ? 2 : 1;
+}
+
 /* refresh battery/volume/mic/clock; returns nonzero if anything changed.
  * stattxt is only a snapshot of all values for change detection. */
 static int updatestatus(void) {
@@ -342,14 +365,16 @@ static int updatestatus(void) {
     micpct = getvolume("@DEFAULT_AUDIO_SOURCE@", &micmute);
     if (micpct >= 0)
         snprintf(mictxt, sizeof mictxt, "%d%%", micpct);
+    micrec = hsttstate();
+    blink = micrec == 1 && !blink;
     clockstr[0] = '\0';
     t = time(NULL);
     if ((tm = localtime(&t)))
         strftime(clockstr, sizeof clockstr, timefmt, tm);
-    snprintf(stattxt, sizeof stattxt, "%s|%s|%s|%s%d|%s%d|%s",
+    snprintf(stattxt, sizeof stattxt, "%s|%s|%s|%s%d|%s%d%d%d|%s",
              cpupct >= 0 ? cputxt : "", memtxt, battxt,
              volpct >= 0 ? voltxt : "", volmute, micpct >= 0 ? mictxt : "",
-             micmute, clockstr);
+             micmute, micrec, blink, clockstr);
     return strcmp(old, stattxt) != 0;
 }
 
@@ -578,7 +603,15 @@ static void drawbar(void) {
         x += w + (int)spacing;
     }
     if (micpct >= 0) {
+        /* hstt live: red, off every other refresh, while it records;
+         * amber while it transcribes */
+        if (micrec)
+            XSetForeground(dpy, gc,
+                           micrec == 2 ? busypx
+                           : blink     ? recpx
+                                       : bgpx);
         drawmic(x, ((int)barh - (int)mich) / 2, micmute);
+        XSetForeground(dpy, gc, fgpx);
         x += (int)(micw + icgap);
         w = slotw(mictxt, mictmpl);
         XftDrawStringUtf8(xd, &xftfg, font, x + w - textw(mictxt), ty,
@@ -896,6 +929,8 @@ static void setup(void) {
     bgpx = getcolor(col_bg);
     fgpx = getcolor(col_fg);
     borderpx_col = getcolor(col_border);
+    recpx = getcolor(col_rec);
+    busypx = getcolor(col_busy);
 
     /* fontconfig name; a set fontsize overrides the pattern's size */
     if (fontsize)
@@ -980,6 +1015,7 @@ static void run(void) {
     fd_set fds;
     struct timeval tv;
     int nfds, nready, xfd = ConnectionNumber(dpy);
+    long period, due = 0;
 
     for (;;) {
         while (XPending(dpy)) {
@@ -1014,10 +1050,17 @@ static void run(void) {
             if (cmdfd > nfds)
                 nfds = cmdfd;
         }
-        /* visible: poll every second so volume changes show up fast;
-         * hidden: wake just past the next minute boundary */
-        tv.tv_sec = visible ? 1 : 60 - (long)(time(NULL) % 60);
-        tv.tv_usec = 0;
+        /* visible: refresh every second so volume changes show up fast,
+         * twice that while the mic blinks; hidden: just past the next
+         * minute boundary. On a clock, not on select timing out, so a
+         * stream of X events (typing in the box) cannot starve it */
+        period = !visible ? (60 - (long)(time(NULL) % 60)) * 1000
+                 : micrec ? 500
+                          : 1000;
+        if (due <= 0 || due - nowms() > period)
+            due = nowms() + period;
+        tv.tv_sec = (due - nowms() > 0 ? due - nowms() : 0) / 1000;
+        tv.tv_usec = (due - nowms() > 0 ? due - nowms() : 0) % 1000 * 1000;
         if ((nready = select(nfds + 1, &fds, NULL, NULL, &tv)) < 0) {
             if (errno == EINTR)
                 continue;
@@ -1027,7 +1070,10 @@ static void run(void) {
             cmdread();
             XSync(dpy, False);
         }
-        if (nready == 0 && updatestatus() && visible) {
+        if (nowms() < due)
+            continue;
+        due = 0;
+        if (updatestatus() && visible) {
             layout();
             drawbar();
             XSync(dpy, False);
